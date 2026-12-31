@@ -1,0 +1,72 @@
+name: render-evidence
+
+# Evidence-only workflow. It takes the artifact of an existing render run, pulls
+# still frames out of it, and publishes them with the video as a GitHub release so
+# a human (or an agent) can look at the actual pixels.
+#
+# It never renders, never uploads anywhere but this repository's own releases, and
+# it cannot touch the render path: it only reads another run's artifact.
+# contents: write is granted here and nowhere else, because a release asset is the
+# one thing that needs it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Actions run id whose mpt-render artifact should be published"
+        type: string
+        required: true
+      frame_times:
+        description: "Comma separated seconds to grab frames at"
+        type: string
+        default: "1,3,6,9"
+
+permissions:
+  contents: write   # releases only - the evidence artifacts
+  actions: read     # download another run's artifact
+
+concurrency:
+  group: render-evidence
+  cancel-in-progress: false
+
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download the render artifact
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          name: mpt-render-${{ inputs.run_id }}
+          path: out
+
+      - name: Probe and grab frames
+        env:
+          TIMES: ${{ inputs.frame_times }}
+        run: |
+          set -euo pipefail
+          ls -l out
+          ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_type,codec_name,width,height \
+            -of default=nw=1 out/video.mp4 | tee out/ffprobe.txt
+          sha256sum out/video.mp4 | tee out/sha256.txt
+          IFS=',' read -ra TS <<< "$TIMES"
+          for t in "${TS[@]}"; do
+            ffmpeg -y -loglevel error -ss "$t" -i out/video.mp4 -frames:v 1 "out/frame-${t}.png" || echo "frame $t failed"
+          done
+          ls -l out
+
+      - name: Publish as a release (evidence only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="sample-${{ inputs.run_id }}"
+          files=(out/video.mp4 out/subtitle.srt out/ffprobe.txt out/sha256.txt)
+          for f in out/frame-*.png; do [ -f "$f" ] && files+=("$f"); done
+          echo "publishing: ${files[*]}"
+          gh release create "$tag" "${files[@]}" \
+            --title "Render lab sample ${{ inputs.run_id }}" \
+            --notes "Non-publishing render-lab output for inspection. Nothing was uploaded to any platform." \
+          || gh release upload "$tag" "${files[@]}" --clobber
