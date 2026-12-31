@@ -1,0 +1,22 @@
+# Render lab config template. scripts/prepare.py fills the placeholders and writes
+# mpt/config.toml at run time. Secrets never live in this file.
+#
+# Publishing is off and stays off: this lab renders files, it never uploads.
+
+[app]
+video_source = "__VIDEO_SOURCE__"
+subtitle_provider = "edge"          # TTS timestamps; no whisper model download
+upload_post_enabled = false         # never publish from this lab
+upload_post_auto_upload = false
+upload_post_platforms = []
+
+# Free stock footage (Pixabay key injected at run time from repo secrets).
+pexels_api_keys = []
+pixabay_api_keys = ["__PIXABAY_API_KEY__"]
+coverr_api_keys = []
+
+# Script and footage terms come from our own pipeline by default; Gemini is only
+# used when the run asks for a script or terms to be generated.
+llm_provider = "gemini"
+gemini_api_key = "__GEMINI_API_KEY__"
+gemini_model_name = ""
