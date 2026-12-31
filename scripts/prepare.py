@@ -15,7 +15,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "config" / "render.toml"
-TARGET = pathlib.Path("config.toml")          # written inside the MPT checkout
+MPT_DIR = pathlib.Path(os.environ.get("LAB_MPT_DIR", "mpt"))
+TARGET = MPT_DIR / "config.toml"              # written inside the MPT checkout
 
 
 def fail(msg):
@@ -46,8 +47,8 @@ def main():
 
     # Read the file back and prove the publishing gate is closed, rather than
     # trusting the template.
-    import toml  # shipped with the MPT dependencies
-    cfg = toml.load(str(TARGET))
+    import tomllib  # stdlib on 3.11+: no dependency on the MPT venv here
+    cfg = tomllib.loads(TARGET.read_text(encoding="utf-8"))
     app = cfg.get("app", {})
     if app.get("upload_post_enabled") is not False:
         fail("upload_post_enabled is not false in the generated config")
@@ -56,8 +57,8 @@ def main():
     if app.get("upload_post_platforms"):
         fail("upload_post_platforms is not empty in the generated config")
 
-    print("config written: video_source=%s llm_provider=%s publishing=off"
-          % (app.get("video_source"), app.get("llm_provider")), flush=True)
+    print("config written: %s (video_source=%s llm_provider=%s publishing=off)"
+          % (TARGET.resolve(), app.get("video_source"), app.get("llm_provider")), flush=True)
 
 
 if __name__ == "__main__":
