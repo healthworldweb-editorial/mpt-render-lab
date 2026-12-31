@@ -1,0 +1,184 @@
+name: mpt-render-lab
+
+# Isolated MoneyPrinterTurbo renderer. Two jobs only:
+#   1. captions-short  - caption-forward Shorts (word-by-word pop-spring subtitles)
+#   2. fallback-render - plain render used when our own make_video path fails
+#
+# Non-publishing by construction: manual dispatch only, no schedule, contents:read,
+# publishing keys forced off in config/render.toml and asserted by scripts/prepare.py
+# before anything renders. This lab never chooses products, never touches our saved
+# links, never posts comments, never uploads a video anywhere.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "captions-short or fallback-render"
+        type: choice
+        options: [captions-short, fallback-render]
+        default: captions-short
+      script:
+        description: "Full narration script (preferred; no LLM needed)"
+        type: string
+        required: false
+      subject:
+        description: "Topic to generate the script from (needs GEMINI_API_KEY)"
+        type: string
+        required: false
+      terms:
+        description: "Footage search terms, comma separated (skips LLM term generation)"
+        type: string
+        required: false
+      materials:
+        description: "Optional repo-relative local media paths, comma separated (forces local source)"
+        type: string
+        required: false
+      aspect:
+        description: "Video aspect"
+        type: choice
+        options: ["9:16", "16:9", "1:1"]
+        default: "9:16"
+      voice:
+        description: "Edge TTS voice name"
+        type: string
+        default: "en-US-EmmaNeural-Female"
+      clip_seconds:
+        description: "Seconds per footage clip"
+        type: string
+        default: "5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mpt-render-lab
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the lab
+        uses: actions/checkout@v4
+
+      - name: Check out MoneyPrinterTurbo at the pinned release
+        uses: actions/checkout@v4
+        with:
+          repository: harry0703/MoneyPrinterTurbo
+          ref: 981eb45ad52f296f5ef04fdd34080eba1f539980   # v1.3.14
+          path: mpt
+
+      - name: Input gate
+        id: gate
+        env:
+          IN_SCRIPT: ${{ inputs.script }}
+          IN_SUBJECT: ${{ inputs.subject }}
+          IN_TERMS: ${{ inputs.terms }}
+          IN_MATERIALS: ${{ inputs.materials }}
+        run: |
+          set -euo pipefail
+          if [ -z "$IN_SCRIPT" ] && [ -z "$IN_SUBJECT" ]; then
+            echo "GATE FAIL: give a script (preferred) or a subject to generate one from"; exit 2
+          fi
+          if [ -n "$IN_MATERIALS" ]; then
+            echo "source=local" >> "$GITHUB_OUTPUT"
+          else
+            echo "source=pixabay" >> "$GITHUB_OUTPUT"
+          fi
+          # The LLM is only needed when we must generate the script or the terms.
+          if [ -n "$IN_SUBJECT" ] || { [ -z "$IN_SCRIPT" ] || [ -z "$IN_TERMS" ]; }; then
+            echo "needs_llm=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_llm=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Python 3.11 and uv
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --quiet uv
+
+      - name: ffmpeg and subtitle fonts
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg fonts-noto-core
+
+      - name: Install the pinned dependency set
+        working-directory: mpt
+        run: uv sync --frozen
+
+      - name: Write config and prove the publishing gate is shut
+        env:
+          LAB_VIDEO_SOURCE: ${{ steps.gate.outputs.source }}
+          LAB_NEEDS_LLM: ${{ steps.gate.outputs.needs_llm }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/prepare.py"
+
+      - name: Render (nothing is uploaded anywhere)
+        working-directory: mpt
+        env:
+          IN_JOB: ${{ inputs.job }}
+          IN_SCRIPT: ${{ inputs.script }}
+          IN_SUBJECT: ${{ inputs.subject }}
+          IN_TERMS: ${{ inputs.terms }}
+          IN_MATERIALS: ${{ inputs.materials }}
+          IN_ASPECT: ${{ inputs.aspect }}
+          IN_VOICE: ${{ inputs.voice }}
+          IN_CLIP: ${{ inputs.clip_seconds }}
+          LAB_VIDEO_SOURCE: ${{ steps.gate.outputs.source }}
+        run: |
+          set -euo pipefail
+          args=(--video-source "$LAB_VIDEO_SOURCE" --video-aspect "$IN_ASPECT"
+                --voice-name "$IN_VOICE" --bgm-type none --n-threads 2
+                --video-clip-duration "$IN_CLIP")
+          [ -n "$IN_SCRIPT" ]    && args+=(--video-script "$IN_SCRIPT")
+          [ -n "$IN_SUBJECT" ]   && args+=(--video-subject "$IN_SUBJECT")
+          [ -n "$IN_TERMS" ]     && args+=(--video-terms "$IN_TERMS")
+          [ -n "$IN_MATERIALS" ] && args+=(--video-materials "$IN_MATERIALS")
+          if [ "$IN_JOB" = "captions-short" ]; then
+            args+=(--subtitle-enabled --subtitle-display-mode word_by_word
+                   --subtitle-animation pop_spring --subtitle-background-enabled
+                   --rounded-subtitle-background --font-size 58)
+          else
+            args+=(--subtitle-enabled --subtitle-display-mode sentence)
+          fi
+          echo "render args: ${args[*]}"
+          uv run python cli.py "${args[@]}" | tee render.log
+
+      - name: Collect outputs and evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          latest=$(ls -t mpt/storage/tasks/*/final-1.mp4 2>/dev/null | head -1 || true)
+          if [ -n "$latest" ]; then
+            dir=$(dirname "$latest")
+            cp "$latest" out/video.mp4
+            [ -f "$dir/subtitle.srt" ] && cp "$dir/subtitle.srt" out/subtitle.srt || true
+            [ -f "$dir/audio.mp3" ] && cp "$dir/audio.mp3" out/audio.mp3 || true
+            sha256sum out/video.mp4 | tee out/sha256.txt
+            ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_type,codec_name,width,height -of default=nw=1 out/video.mp4 | tee out/ffprobe.txt
+          else
+            echo "no final video produced" | tee out/FAILED.txt
+          fi
+          cp mpt/render.log out/render.log 2>/dev/null || true
+          {
+            echo "job=${{ inputs.job }}"
+            echo "source=${{ steps.gate.outputs.source }}"
+            echo "aspect=${{ inputs.aspect }}"
+            echo "voice=${{ inputs.voice }}"
+            echo "terms=${{ inputs.terms }}"
+            echo "script_chars=$(printf '%s' "${{ inputs.script }}" | wc -c)"
+            echo "run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
+            echo "commit=${{ github.sha }}"
+          } > out/run.txt
+
+      - name: Upload the render
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpt-render-${{ github.run_id }}
+          path: out/
+          if-no-files-found: warn
