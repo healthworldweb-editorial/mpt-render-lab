@@ -73,6 +73,7 @@ jobs:
       - name: Publish as a release (evidence only)
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="sample-${{ inputs.run_id }}"
