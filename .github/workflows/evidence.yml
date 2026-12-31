@@ -39,21 +39,34 @@ jobs:
         with:
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
-          name: mpt-render-${{ inputs.run_id }}
           path: out
+
+      - name: Ensure ffmpeg
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -1
 
       - name: Probe and grab frames
         env:
           TIMES: ${{ inputs.frame_times }}
         run: |
           set -euo pipefail
-          ls -l out
+          echo "--- artifact tree ---"
+          find out -maxdepth 4 -type f | head -80
+          MP4=$(find out -type f -name '*.mp4' | head -1)
+          echo "mp4=$MP4"
+          test -n "$MP4"
+          echo "MP4=$MP4" >> "$GITHUB_ENV"
           ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_type,codec_name,width,height \
-            -of default=nw=1 out/video.mp4 | tee out/ffprobe.txt
-          sha256sum out/video.mp4 | tee out/sha256.txt
+            -of default=nw=1 "$MP4" | tee out/ffprobe.txt
+          sha256sum "$MP4" | tee out/sha256.txt
           IFS=',' read -ra TS <<< "$TIMES"
           for t in "${TS[@]}"; do
-            ffmpeg -y -loglevel error -ss "$t" -i out/video.mp4 -frames:v 1 "out/frame-${t}.png" || echo "frame $t failed"
+            ffmpeg -y -loglevel error -ss "$t" -i "$MP4" -frames:v 1 "out/frame-${t}.png" || echo "frame $t failed"
           done
           ls -l out
 
@@ -63,8 +76,10 @@ jobs:
         run: |
           set -euo pipefail
           tag="sample-${{ inputs.run_id }}"
-          files=(out/video.mp4 out/subtitle.srt out/ffprobe.txt out/sha256.txt)
-          for f in out/frame-*.png; do [ -f "$f" ] && files+=("$f"); done
+          files=("$MP4")
+          [ -f out/ffprobe.txt ] && files+=(out/ffprobe.txt)
+          [ -f out/sha256.txt ] && files+=(out/sha256.txt)
+          while IFS= read -r f; do files+=("$f"); done < <(find out -type f \( -name '*.srt' -o -name '*.png' \) | sort)
           echo "publishing: ${files[*]}"
           gh release create "$tag" "${files[@]}" \
             --title "Render lab sample ${{ inputs.run_id }}" \
